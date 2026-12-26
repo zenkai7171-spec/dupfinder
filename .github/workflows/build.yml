@@ -1,0 +1,82 @@
+name: Build & Test
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build (GCC strict)
+        run: gcc -std=c11 -O2 -Wall -Wextra -Wpedantic -Werror -Iinclude src/*.c -o dupfinder
+
+      - name: Build & Run (ASan/UBSan smoke test)
+        run: |
+          gcc -std=c11 -g -Wall -Wextra -Wpedantic -Werror -fsanitize=address,undefined -Iinclude src/*.c -o dupfinder_asan
+          TMP=$(mktemp -d)
+          printf "same-content" > "$TMP/a.txt"
+          printf "same-content" > "$TMP/b.txt"
+          printf "diff-content" > "$TMP/c.txt"
+          ln "$TMP/a.txt" "$TMP/hardlink_a.txt"
+          OUT=$(printf "3\n" | ./dupfinder_asan "$TMP")
+          echo "$OUT"
+          echo "$OUT" | grep -q "Duplicate groups detected: 1"
+          rm -rf "$TMP" dupfinder_asan
+
+  windows-msvc:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup MSVC developer command prompt
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Build (MSVC static /MT /W4 /WX)
+        shell: cmd
+        run: cl /nologo /O2 /MT /W4 /WX /Iinclude src\main.c src\scanner.c src\comparator.c /Fe:dupfinder.exe
+
+      - name: Smoke test (Windows MSVC)
+        shell: pwsh
+        run: |
+          $tmp = Join-Path $env:RUNNER_TEMP "df_msvc_test"
+          New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+          [System.IO.File]::WriteAllText((Join-Path $tmp "a.txt"), "same-content")
+          [System.IO.File]::WriteAllText((Join-Path $tmp "b.txt"), "same-content")
+          [System.IO.File]::WriteAllText((Join-Path $tmp "日本語.txt"), "same-content")
+          New-Item -ItemType HardLink -Path (Join-Path $tmp "hl.txt") -Target (Join-Path $tmp "a.txt") | Out-Null
+          $out = "s`n" | .\dupfinder.exe $tmp
+          Write-Host $out
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          if ($out -notmatch "Duplicate groups detected: 1") { exit 1 }
+          if ($out -notmatch "3 identical files") { exit 1 }
+          Remove-Item -Recurse -Force $tmp
+
+  windows-mingw:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build (MinGW-w64 static)
+        shell: pwsh
+        run: |
+          gcc -std=c11 -O2 -Wall -Wextra -Wpedantic -Werror -s -static -Iinclude src/*.c -lshell32 -o dupfinder.exe
+          Get-Item dupfinder.exe | Select-Object Name, Length
+
+      - name: Smoke test (Windows MinGW-w64)
+        shell: pwsh
+        run: |
+          $tmp = Join-Path $env:RUNNER_TEMP "df_mingw_test"
+          New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+          [System.IO.File]::WriteAllText((Join-Path $tmp "a.txt"), "same-content")
+          [System.IO.File]::WriteAllText((Join-Path $tmp "b.txt"), "same-content")
+          New-Item -ItemType HardLink -Path (Join-Path $tmp "hl.txt") -Target (Join-Path $tmp "a.txt") | Out-Null
+          $out = "3`n" | .\dupfinder.exe $tmp
+          Write-Host $out
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          if ($out -notmatch "Duplicate groups detected: 1") { exit 1 }
+          Remove-Item -Recurse -Force $tmp

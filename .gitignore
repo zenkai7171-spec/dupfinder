@@ -1,9 +1,14 @@
-# Compiled binaries
-*.exe
-*.o
-*.out
+# Binaries & build artifacts
 dupfinder
+dupfinder.exe
+*.o
+*.obj
+*.pdb
+*.ilk
+*.out
 
-# OS metadata
+# IDE / OS metadata
+.vscode/
+.idea/
 .DS_Store
 Thumbs.db

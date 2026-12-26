@@ -2,79 +2,476 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 
-#include <stdio.h>
-#include <stdbool.h>
-#include <string.h>
-#include <dirent.h>
-#include <sys/stat.h>
 #include "scanner.h"
 
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
 #ifdef _WIN32
-#define PATH_SEP '\\'
-#define STAT_FUNC stat
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
 #else
-#define PATH_SEP '/'
-#define STAT_FUNC lstat
+#include <dirent.h>
+#include <sys/stat.h>
 #endif
 
-static int scan_recursive(const char *dir_path, FileList *list, bool *warned_limit) {
+void file_list_init(FileList *list) {
+    if (!list) {
+        return;
+    }
+    list->files = NULL;
+    list->count = 0;
+    list->capacity = 0;
+    list->arena = NULL;
+    list->arena_len = 0;
+    list->arena_cap = 0;
+}
+
+void file_list_free(FileList *list) {
+    if (!list) {
+        return;
+    }
+    free(list->files);
+    free(list->arena);
+    file_list_init(list);
+}
+
+const char *file_list_path(const FileList *list, size_t idx) {
+    return list->arena + list->files[idx].path_offset;
+}
+
+static bool file_list_reserve_entry(FileList *list) {
+    if (list->count < list->capacity) {
+        return true;
+    }
+
+    size_t new_cap = (list->capacity == 0) ? 64 : list->capacity * 2;
+    if (new_cap < list->capacity || new_cap > SIZE_MAX / sizeof(FileEntry)) {
+        return false;
+    }
+
+    FileEntry *grown = realloc(list->files, new_cap * sizeof(FileEntry));
+    if (!grown) {
+        return false;
+    }
+
+    list->files = grown;
+    list->capacity = new_cap;
+    return true;
+}
+
+static bool file_list_append_path(FileList *list, const char *path, size_t path_len, size_t *out_offset) {
+    if (path_len == SIZE_MAX) {
+        return false;
+    }
+    size_t needed = path_len + 1;
+    if (needed > SIZE_MAX - list->arena_len) {
+        return false;
+    }
+    size_t required = list->arena_len + needed;
+
+    if (required > list->arena_cap) {
+        size_t new_cap = (list->arena_cap == 0) ? 4096 : list->arena_cap;
+        while (new_cap < required) {
+            if (new_cap > SIZE_MAX / 2) {
+                new_cap = required;
+                break;
+            }
+            new_cap *= 2;
+        }
+
+        char *grown = realloc(list->arena, new_cap);
+        if (!grown) {
+            return false;
+        }
+        list->arena = grown;
+        list->arena_cap = new_cap;
+    }
+
+    *out_offset = list->arena_len;
+    memcpy(list->arena + list->arena_len, path, path_len);
+    list->arena[list->arena_len + path_len] = '\0';
+    list->arena_len += needed;
+    return true;
+}
+
+static bool file_list_add(FileList *list, const char *path, size_t path_len,
+                          uint64_t size, bool has_id, uint64_t dev, uint64_t ino) {
+    if (!file_list_reserve_entry(list)) {
+        return false;
+    }
+
+    size_t offset = 0;
+    if (!file_list_append_path(list, path, path_len, &offset)) {
+        return false;
+    }
+
+    FileEntry *fe = &list->files[list->count];
+    fe->path_offset = offset;
+    fe->size = size;
+    fe->partial_hash = 0;
+    fe->full_hash = 0;
+    fe->dev = dev;
+    fe->ino = ino;
+    fe->flags = has_id ? DF_ENTRY_HAS_ID : 0u;
+    list->count++;
+    return true;
+}
+
+#ifdef _WIN32
+
+char *wide_to_utf8(const wchar_t *wide_str) {
+    if (!wide_str) {
+        return NULL;
+    }
+    int needed = WideCharToMultiByte(CP_UTF8, 0, wide_str, -1, NULL, 0, NULL, NULL);
+    if (needed <= 0) {
+        return NULL;
+    }
+    char *out = malloc((size_t)needed);
+    if (!out) {
+        return NULL;
+    }
+    if (WideCharToMultiByte(CP_UTF8, 0, wide_str, -1, out, needed, NULL, NULL) <= 0) {
+        free(out);
+        return NULL;
+    }
+    return out;
+}
+
+static wchar_t *utf8_to_wide_raw(const char *utf8_str) {
+    if (!utf8_str) {
+        return NULL;
+    }
+    int needed = MultiByteToWideChar(CP_UTF8, 0, utf8_str, -1, NULL, 0);
+    if (needed <= 0) {
+        return NULL;
+    }
+    wchar_t *out = malloc((size_t)needed * sizeof(wchar_t));
+    if (!out) {
+        return NULL;
+    }
+    if (MultiByteToWideChar(CP_UTF8, 0, utf8_str, -1, out, needed) <= 0) {
+        free(out);
+        return NULL;
+    }
+    return out;
+}
+
+static bool has_long_path_prefix(const wchar_t *w) {
+    return w[0] == L'\\' && w[1] == L'\\' && w[2] == L'?' && w[3] == L'\\';
+}
+
+// Returns a heap-allocated wide path prefixed with \\?\ (or \\?\UNC\) when the
+// path is long enough to exceed legacy MAX_PATH limits.
+static wchar_t *ensure_win_long_path_w(const wchar_t *path) {
+    if (!path) {
+        return NULL;
+    }
+    size_t len = wcslen(path);
+
+    if (has_long_path_prefix(path) || len < 248) {
+        wchar_t *copy = malloc((len + 1) * sizeof(wchar_t));
+        if (!copy) {
+            return NULL;
+        }
+        memcpy(copy, path, (len + 1) * sizeof(wchar_t));
+        return copy;
+    }
+
+    DWORD abs_len = GetFullPathNameW(path, 0, NULL, NULL);
+    if (abs_len == 0) {
+        return NULL;
+    }
+
+    wchar_t *abs_buf = malloc((size_t)abs_len * sizeof(wchar_t));
+    if (!abs_buf) {
+        return NULL;
+    }
+
+    DWORD written = GetFullPathNameW(path, abs_len, abs_buf, NULL);
+    if (written == 0 || written >= abs_len) {
+        free(abs_buf);
+        return NULL;
+    }
+
+    // \\?\ disables automatic slash conversion, so normalize '/' to '\'.
+    for (DWORD i = 0; i < written; i++) {
+        if (abs_buf[i] == L'/') {
+            abs_buf[i] = L'\\';
+        }
+    }
+
+    if (has_long_path_prefix(abs_buf)) {
+        return abs_buf;
+    }
+
+    bool is_unc = (written >= 2 && abs_buf[0] == L'\\' && abs_buf[1] == L'\\');
+    const wchar_t *prefix = is_unc ? L"\\\\?\\UNC\\" : L"\\\\?\\";
+    size_t prefix_len = wcslen(prefix);
+    size_t skip = is_unc ? 2 : 0;
+    size_t tail_len = (size_t)written - skip;
+
+    wchar_t *result = malloc((prefix_len + tail_len + 1) * sizeof(wchar_t));
+    if (!result) {
+        free(abs_buf);
+        return NULL;
+    }
+
+    memcpy(result, prefix, prefix_len * sizeof(wchar_t));
+    memcpy(result + prefix_len, abs_buf + skip, tail_len * sizeof(wchar_t));
+    result[prefix_len + tail_len] = L'\0';
+    free(abs_buf);
+    return result;
+}
+
+wchar_t *utf8_to_win_long_path(const char *utf8_path) {
+    wchar_t *raw = utf8_to_wide_raw(utf8_path);
+    if (!raw) {
+        return NULL;
+    }
+    wchar_t *long_path = ensure_win_long_path_w(raw);
+    free(raw);
+    return long_path;
+}
+
+static HANDLE find_first_fast(const wchar_t *pattern, WIN32_FIND_DATAW *ffd) {
+    HANDLE h = FindFirstFileExW(pattern,
+                                FindExInfoBasic,
+                                ffd,
+                                FindExSearchNameMatch,
+                                NULL,
+                                FIND_FIRST_EX_LARGE_FETCH);
+    if (h == INVALID_HANDLE_VALUE && GetLastError() == ERROR_INVALID_PARAMETER) {
+        // Fallback for Windows versions prior to Windows 7 / Server 2008 R2.
+        h = FindFirstFileExW(pattern,
+                             FindExInfoStandard,
+                             ffd,
+                             FindExSearchNameMatch,
+                             NULL,
+                             0);
+    }
+    return h;
+}
+
+static int scan_recursive_w(const wchar_t *dir_path, FileList *list, bool *oom) {
+    if (*oom) {
+        return 0;
+    }
+
+    size_t dir_len = wcslen(dir_path);
+    bool has_sep = (dir_len > 0 &&
+                    (dir_path[dir_len - 1] == L'\\' || dir_path[dir_len - 1] == L'/'));
+
+    // Build "<dir>\*" using the extended-length prefix when needed.
+    wchar_t *raw_pattern = malloc((dir_len + 3) * sizeof(wchar_t));
+    if (!raw_pattern) {
+        *oom = true;
+        return 0;
+    }
+    memcpy(raw_pattern, dir_path, dir_len * sizeof(wchar_t));
+    size_t p = dir_len;
+    if (!has_sep) {
+        raw_pattern[p++] = L'\\';
+    }
+    raw_pattern[p++] = L'*';
+    raw_pattern[p] = L'\0';
+
+    wchar_t *pattern = ensure_win_long_path_w(raw_pattern);
+    free(raw_pattern);
+    if (!pattern) {
+        *oom = true;
+        return 0;
+    }
+
+    WIN32_FIND_DATAW ffd;
+    HANDLE hFind = find_first_fast(pattern, &ffd);
+    free(pattern);
+
+    if (hFind == INVALID_HANDLE_VALUE) {
+        return 0;
+    }
+
+    do {
+        if (wcscmp(ffd.cFileName, L".") == 0 || wcscmp(ffd.cFileName, L"..") == 0) {
+            continue;
+        }
+
+        // Skip NTFS junctions, symlinks, and other reparse points to avoid loops.
+        if (ffd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {
+            continue;
+        }
+
+        size_t name_len = wcslen(ffd.cFileName);
+        size_t sep_len = has_sep ? 0 : 1;
+        size_t child_len = dir_len + sep_len + name_len;
+
+        wchar_t *child = malloc((child_len + 1) * sizeof(wchar_t));
+        if (!child) {
+            *oom = true;
+            break;
+        }
+        memcpy(child, dir_path, dir_len * sizeof(wchar_t));
+        if (!has_sep) {
+            child[dir_len] = L'\\';
+        }
+        memcpy(child + dir_len + sep_len, ffd.cFileName, (name_len + 1) * sizeof(wchar_t));
+
+        if (ffd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            scan_recursive_w(child, list, oom);
+        } else {
+            uint64_t size = ((uint64_t)ffd.nFileSizeHigh << 32) | (uint64_t)ffd.nFileSizeLow;
+            char *utf8_child = wide_to_utf8(child);
+            if (!utf8_child) {
+                free(child);
+                *oom = true;
+                break;
+            }
+            if (!file_list_add(list, utf8_child, strlen(utf8_child), size, false, 0, 0)) {
+                free(utf8_child);
+                free(child);
+                *oom = true;
+                break;
+            }
+            free(utf8_child);
+        }
+
+        free(child);
+    } while (FindNextFileW(hFind, &ffd) != 0);
+
+    FindClose(hFind);
+    return 1;
+}
+
+int scan_directory(const char *dir_path, FileList *list) {
+    if (!dir_path || !list) {
+        return 0;
+    }
+
+    wchar_t *wide_dir = utf8_to_wide_raw(dir_path);
+    if (!wide_dir) {
+        return 0;
+    }
+
+    bool oom = false;
+    int ok = scan_recursive_w(wide_dir, list, &oom);
+    free(wide_dir);
+
+    if (oom) {
+        fprintf(stderr, "Error: Out of memory while scanning directory.\n");
+        return 0;
+    }
+    return ok;
+}
+
+bool get_file_identity(const char *path, uint64_t *dev, uint64_t *ino) {
+    if (!path || !dev || !ino) {
+        return false;
+    }
+
+    wchar_t *wpath = utf8_to_win_long_path(path);
+    if (!wpath) {
+        return false;
+    }
+
+    HANDLE h = CreateFileW(wpath,
+                           0,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL,
+                           OPEN_EXISTING,
+                           FILE_FLAG_BACKUP_SEMANTICS,
+                           NULL);
+    free(wpath);
+    if (h == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+
+    BY_HANDLE_FILE_INFORMATION info;
+    bool ok = (GetFileInformationByHandle(h, &info) != 0);
+    CloseHandle(h);
+    if (!ok) {
+        return false;
+    }
+
+    *dev = (uint64_t)info.dwVolumeSerialNumber;
+    *ino = ((uint64_t)info.nFileIndexHigh << 32) | (uint64_t)info.nFileIndexLow;
+    return true;
+}
+
+int delete_file_path(const char *path) {
+    if (!path) {
+        return -1;
+    }
+
+    wchar_t *wpath = utf8_to_win_long_path(path);
+    if (!wpath) {
+        return -1;
+    }
+
+    BOOL ok = DeleteFileW(wpath);
+    free(wpath);
+    return ok ? 0 : -1;
+}
+
+#else // POSIX fallback
+
+static int scan_recursive_posix(const char *dir_path, FileList *list, bool *oom) {
+    if (*oom) {
+        return 0;
+    }
+
     DIR *d = opendir(dir_path);
     if (!d) {
         return 0;
     }
 
     size_t dir_len = strlen(dir_path);
-    bool has_trailing_sep = (dir_len > 0 &&
-                             (dir_path[dir_len - 1] == '/' || dir_path[dir_len - 1] == '\\'));
+    bool has_sep = (dir_len > 0 && dir_path[dir_len - 1] == '/');
 
     struct dirent *entry;
     while ((entry = readdir(d)) != NULL) {
-        // Skip current (.) and parent (..) directory entries
         if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) {
             continue;
         }
 
-        char full_path[MAX_PATH_LEN];
-        int written;
-        if (has_trailing_sep) {
-            written = snprintf(full_path, sizeof(full_path), "%s%s", dir_path, entry->d_name);
-        } else {
-            written = snprintf(full_path, sizeof(full_path), "%s%c%s", dir_path, PATH_SEP, entry->d_name);
-        }
+        size_t name_len = strlen(entry->d_name);
+        size_t sep_len = has_sep ? 0 : 1;
+        size_t full_len = dir_len + sep_len + name_len;
 
-        if (written < 0 || (size_t)written >= sizeof(full_path)) {
-            fprintf(stderr, "Warning: Skipping path exceeding %d bytes: %s%c%s\n",
-                    MAX_PATH_LEN - 1, dir_path, PATH_SEP, entry->d_name);
-            continue;
+        char *full_path = malloc(full_len + 1);
+        if (!full_path) {
+            *oom = true;
+            break;
         }
+        memcpy(full_path, dir_path, dir_len);
+        if (!has_sep) {
+            full_path[dir_len] = '/';
+        }
+        memcpy(full_path + dir_len + sep_len, entry->d_name, name_len + 1);
 
         struct stat st;
-        if (STAT_FUNC(full_path, &st) != 0) {
-            continue;
+        if (lstat(full_path, &st) == 0) {
+            if (S_ISDIR(st.st_mode)) {
+                scan_recursive_posix(full_path, list, oom);
+            } else if (S_ISREG(st.st_mode) && st.st_size >= 0) {
+                if (!file_list_add(list, full_path, full_len,
+                                   (uint64_t)st.st_size,
+                                   true,
+                                   (uint64_t)st.st_dev,
+                                   (uint64_t)st.st_ino)) {
+                    free(full_path);
+                    *oom = true;
+                    break;
+                }
+            }
         }
 
-        if (S_ISDIR(st.st_mode)) {
-            scan_recursive(full_path, list, warned_limit);
-        } else if (S_ISREG(st.st_mode)) {
-            if (list->count < MAX_FILES) {
-                FileEntry *fe = &list->files[list->count];
-                memcpy(fe->path, full_path, (size_t)written + 1);
-                fe->size = (long long)st.st_size;
-#ifndef _WIN32
-                fe->has_file_id = true;
-                fe->dev = (unsigned long long)st.st_dev;
-                fe->ino = (unsigned long long)st.st_ino;
-#else
-                fe->has_file_id = false;
-                fe->dev = 0;
-                fe->ino = 0;
-#endif
-                list->count++;
-            } else if (!*warned_limit) {
-                fprintf(stderr, "Warning: Reached maximum file limit (%d); remaining files skipped.\n",
-                        MAX_FILES);
-                *warned_limit = true;
-            }
+        free(full_path);
+        if (*oom) {
+            break;
         }
     }
 
@@ -87,7 +484,33 @@ int scan_directory(const char *dir_path, FileList *list) {
         return 0;
     }
 
-    list->count = 0;
-    bool warned_limit = false;
-    return scan_recursive(dir_path, list, &warned_limit);
+    bool oom = false;
+    int ok = scan_recursive_posix(dir_path, list, &oom);
+    if (oom) {
+        fprintf(stderr, "Error: Out of memory while scanning directory.\n");
+        return 0;
+    }
+    return ok;
 }
+
+bool get_file_identity(const char *path, uint64_t *dev, uint64_t *ino) {
+    if (!path || !dev || !ino) {
+        return false;
+    }
+    struct stat st;
+    if (lstat(path, &st) != 0) {
+        return false;
+    }
+    *dev = (uint64_t)st.st_dev;
+    *ino = (uint64_t)st.st_ino;
+    return true;
+}
+
+int delete_file_path(const char *path) {
+    if (!path) {
+        return -1;
+    }
+    return (remove(path) == 0) ? 0 : -1;
+}
+
+#endif // _WIN32
