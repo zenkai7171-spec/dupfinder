@@ -47,7 +47,19 @@ dupfinder/
 
 ---
 
-## Build
+## Download (No Compiler Required)
+
+Windows users do **not** need GCC, MinGW, or MSVC installed. Download a prebuilt, standalone executable from the [Releases page](https://github.com/zenkai7171-spec/dupfinder/releases):
+
+- **`dupfinder-win-x64.exe`** — 64-bit Windows (recommended for modern PCs)
+- **`dupfinder-win-x86.exe`** — 32-bit Windows (compatible with older 32-bit PCs and 64-bit Windows)
+- **`SHA256SUMS.txt`** — SHA-256 checksums for verifying downloads
+
+> **Note:** Because the binary is unsigned, Windows SmartScreen may show a warning on first run. Click **More info → Run anyway**, or verify the file hash against `SHA256SUMS.txt`.
+
+---
+
+## Build (From Source)
 
 ### Windows (MSVC)
 

@@ -3,6 +3,7 @@ name: Build & Test
 on:
   push:
     branches: [ main ]
+    tags: [ 'v*' ]
   pull_request:
     branches: [ main ]
 
@@ -28,22 +29,24 @@ jobs:
           echo "$OUT" | grep -q "Duplicate groups detected: 1"
           rm -rf "$TMP" dupfinder_asan
 
-  windows-msvc:
+  windows-msvc-x64:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
 
-      - name: Setup MSVC developer command prompt
+      - name: Setup MSVC developer command prompt (x64)
         uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
 
-      - name: Build (MSVC static /MT /W4 /WX)
+      - name: Build (MSVC x64 static /MT /W4 /WX)
         shell: cmd
         run: cl /nologo /O2 /MT /W4 /WX /Iinclude src\main.c src\scanner.c src\comparator.c /Fe:dupfinder.exe
 
-      - name: Smoke test (Windows MSVC)
+      - name: Smoke test (Windows MSVC x64)
         shell: pwsh
         run: |
-          $tmp = Join-Path $env:RUNNER_TEMP "df_msvc_test"
+          $tmp = Join-Path $env:RUNNER_TEMP "df_msvc_x64_test"
           New-Item -ItemType Directory -Force -Path $tmp | Out-Null
           [System.IO.File]::WriteAllText((Join-Path $tmp "a.txt"), "same-content")
           [System.IO.File]::WriteAllText((Join-Path $tmp "b.txt"), "same-content")
@@ -56,27 +59,111 @@ jobs:
           if ($out -notmatch "3 identical files") { exit 1 }
           Remove-Item -Recurse -Force $tmp
 
-  windows-mingw:
+  windows-msvc-x86:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
 
-      - name: Build (MinGW-w64 static)
+      - name: Setup MSVC developer command prompt (x86)
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x86
+
+      - name: Build (MSVC x86 static /MT /W4 /WX)
+        shell: cmd
+        run: cl /nologo /O2 /MT /W4 /WX /Iinclude src\main.c src\scanner.c src\comparator.c /Fe:dupfinder-win-x86.exe
+
+      - name: Smoke test (Windows MSVC x86)
         shell: pwsh
         run: |
-          gcc -std=c11 -O2 -Wall -Wextra -Wpedantic -Werror -s -static -Iinclude src/*.c -lshell32 -o dupfinder.exe
-          Get-Item dupfinder.exe | Select-Object Name, Length
+          Get-Item dupfinder-win-x86.exe | Select-Object Name, Length
+          $tmp = Join-Path $env:RUNNER_TEMP "df_msvc_x86_test"
+          New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+          [System.IO.File]::WriteAllText((Join-Path $tmp "a.txt"), "same-content")
+          [System.IO.File]::WriteAllText((Join-Path $tmp "b.txt"), "same-content")
+          New-Item -ItemType HardLink -Path (Join-Path $tmp "hl.txt") -Target (Join-Path $tmp "a.txt") | Out-Null
+          $out = ("3`n" | .\dupfinder-win-x86.exe $tmp) | Out-String
+          Write-Host $out
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          if ($out -notmatch "Duplicate groups detected: 1") { exit 1 }
+          Remove-Item -Recurse -Force $tmp
 
-      - name: Smoke test (Windows MinGW-w64)
+      - name: Upload x86 binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: dupfinder-win-x86
+          path: dupfinder-win-x86.exe
+          if-no-files-found: error
+
+  windows-mingw-x64:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build (MinGW-w64 x64 static)
+        shell: pwsh
+        run: |
+          gcc -std=c11 -O2 -Wall -Wextra -Wpedantic -Werror -s -static -Iinclude src/*.c -lshell32 -o dupfinder-win-x64.exe
+          Get-Item dupfinder-win-x64.exe | Select-Object Name, Length
+
+      - name: Smoke test (Windows MinGW-w64 x64)
         shell: pwsh
         run: |
           $tmp = Join-Path $env:RUNNER_TEMP "df_mingw_test"
           New-Item -ItemType Directory -Force -Path $tmp | Out-Null
           [System.IO.File]::WriteAllText((Join-Path $tmp "a.txt"), "same-content")
           [System.IO.File]::WriteAllText((Join-Path $tmp "b.txt"), "same-content")
+          [System.IO.File]::WriteAllText((Join-Path $tmp "日本語.txt"), "same-content")
           New-Item -ItemType HardLink -Path (Join-Path $tmp "hl.txt") -Target (Join-Path $tmp "a.txt") | Out-Null
-          $out = ("3`n" | .\dupfinder.exe $tmp) | Out-String
+          $out = ("s`n" | .\dupfinder-win-x64.exe $tmp) | Out-String
           Write-Host $out
           if ($LASTEXITCODE -ne 0) { exit 1 }
           if ($out -notmatch "Duplicate groups detected: 1") { exit 1 }
+          if ($out -notmatch "3 identical files") { exit 1 }
           Remove-Item -Recurse -Force $tmp
+
+      - name: Upload x64 binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: dupfinder-win-x64
+          path: dupfinder-win-x64.exe
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [ linux, windows-msvc-x64, windows-msvc-x86, windows-mingw-x64 ]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download x64 binary
+        uses: actions/download-artifact@v4
+        with:
+          name: dupfinder-win-x64
+          path: dist
+
+      - name: Download x86 binary
+        uses: actions/download-artifact@v4
+        with:
+          name: dupfinder-win-x86
+          path: dist
+
+      - name: Generate SHA-256 checksums
+        run: |
+          cd dist
+          sha256sum dupfinder-win-x64.exe dupfinder-win-x86.exe > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ github.ref_name }}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/dupfinder-win-x64.exe dist/dupfinder-win-x86.exe dist/SHA256SUMS.txt --clobber
+          else
+            gh release create "$TAG" dist/dupfinder-win-x64.exe dist/dupfinder-win-x86.exe dist/SHA256SUMS.txt \
+              --title "dupfinder $TAG - Windows CLI" \
+              --generate-notes \
+              --latest
+          fi
