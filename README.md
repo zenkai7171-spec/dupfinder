@@ -23,6 +23,7 @@ Just double-click it, pick a folder, and clean up duplicate files safely (remove
 
 ## Why It's Safe & Fast
 
+- **Whole-folder duplicate cleanup**: If an entire folder is an exact copy of another folder, `dupfinder` offers to move the **whole folder** to the Recycle Bin in a single keypress instead of asking file by file (and never removes a folder with extra unique files).
 - **Moves to Recycle Bin on Windows**: Uses `SHFileOperationW` (`FOF_ALLOWUNDO`) instead of permanent deletion.
 - **No false duplicates**: Compares actual file bytes before reporting any duplicate.
 - **Skips empty (0-byte) files**: Avoids deleting placeholder files that free `0` bytes.

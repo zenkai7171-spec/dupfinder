@@ -2,10 +2,26 @@
 #define COMPARATOR_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #define PARTIAL_HASH_SIZE 4096U  // 4 KB quick fingerprint
 #define IO_CHUNK_SIZE     65536U // 64 KB sequential read buffer
+
+// Public streaming XXH64 hash state (reused for both file and folder hashing).
+typedef struct {
+    uint64_t total_len;
+    uint64_t v1;
+    uint64_t v2;
+    uint64_t v3;
+    uint64_t v4;
+    unsigned char mem[32];
+    size_t memsize;
+} DfHashState;
+
+void df_hash_init(DfHashState *s);
+void df_hash_update(DfHashState *s, const void *data, size_t len);
+uint64_t df_hash_digest(const DfHashState *s);
 
 // Returns the size of a file in bytes, or -1 if the file cannot be accessed.
 long long get_file_size(const char *filepath);

@@ -22,16 +22,6 @@
 #define XXH_PRIME64_4 0x85EBCA77C2B2AE63ULL
 #define XXH_PRIME64_5 0x27D4EB2F165667C5ULL
 
-typedef struct {
-    uint64_t total_len;
-    uint64_t v1;
-    uint64_t v2;
-    uint64_t v3;
-    uint64_t v4;
-    unsigned char mem[32];
-    size_t memsize;
-} Xxh64State;
-
 static uint64_t xxh_rotl64(uint64_t x, unsigned int r) {
     return (x << r) | (x >> (64U - r));
 }
@@ -68,7 +58,7 @@ static uint64_t xxh64_merge_round(uint64_t acc, uint64_t val) {
     return acc;
 }
 
-static void xxh64_init(Xxh64State *s) {
+void df_hash_init(DfHashState *s) {
     memset(s, 0, sizeof(*s));
     s->v1 = XXH_PRIME64_1 + XXH_PRIME64_2;
     s->v2 = XXH_PRIME64_2;
@@ -76,11 +66,12 @@ static void xxh64_init(Xxh64State *s) {
     s->v4 = (uint64_t)0 - XXH_PRIME64_1;
 }
 
-static void xxh64_update(Xxh64State *s, const unsigned char *data, size_t len) {
+void df_hash_update(DfHashState *s, const void *raw_data, size_t len) {
     if (len == 0) {
         return;
     }
 
+    const unsigned char *data = (const unsigned char *)raw_data;
     s->total_len += (uint64_t)len;
     const unsigned char *p = data;
     const unsigned char *end = data + len;
@@ -117,7 +108,7 @@ static void xxh64_update(Xxh64State *s, const unsigned char *data, size_t len) {
     }
 }
 
-static uint64_t xxh64_digest(const Xxh64State *s) {
+uint64_t df_hash_digest(const DfHashState *s) {
     uint64_t h;
     if (s->total_len >= 32) {
         h = xxh_rotl64(s->v1, 1) +
@@ -298,10 +289,10 @@ bool compute_partial_hash(const char *filepath, uint64_t *out_hash) {
         return false;
     }
 
-    Xxh64State state;
-    xxh64_init(&state);
-    xxh64_update(&state, buf, bytes);
-    *out_hash = xxh64_digest(&state);
+    DfHashState state;
+    df_hash_init(&state);
+    df_hash_update(&state, buf, bytes);
+    *out_hash = df_hash_digest(&state);
     return true;
 }
 
@@ -321,8 +312,8 @@ bool compute_full_hash(const char *filepath, uint64_t *out_hash) {
         return false;
     }
 
-    Xxh64State state;
-    xxh64_init(&state);
+    DfHashState state;
+    df_hash_init(&state);
 
     bool ok = true;
     while (1) {
@@ -334,7 +325,7 @@ bool compute_full_hash(const char *filepath, uint64_t *out_hash) {
         if (bytes == 0) {
             break;
         }
-        xxh64_update(&state, buf, bytes);
+        df_hash_update(&state, buf, bytes);
     }
 
     free(buf);
@@ -344,7 +335,7 @@ bool compute_full_hash(const char *filepath, uint64_t *out_hash) {
         return false;
     }
 
-    *out_hash = xxh64_digest(&state);
+    *out_hash = df_hash_digest(&state);
     return true;
 }
 
