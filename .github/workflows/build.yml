@@ -157,12 +157,14 @@ jobs:
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
         run: |
           TAG="${{ github.ref_name }}"
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/dupfinder-win-x64.exe dist/dupfinder-win-x86.exe dist/SHA256SUMS.txt --clobber
+          if gh release view "$TAG" -R "$REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/dupfinder-win-x64.exe dist/dupfinder-win-x86.exe dist/SHA256SUMS.txt -R "$REPO" --clobber
           else
             gh release create "$TAG" dist/dupfinder-win-x64.exe dist/dupfinder-win-x86.exe dist/SHA256SUMS.txt \
+              -R "$REPO" \
               --title "dupfinder $TAG - Windows CLI" \
               --generate-notes \
               --latest
