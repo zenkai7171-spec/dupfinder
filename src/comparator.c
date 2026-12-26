@@ -6,6 +6,9 @@
 #define CHUNK_SIZE 4096 // 4 KB buffer
 
 long long get_file_size(const char *filepath) {
+    if (!filepath) {
+        return -1;
+    }
     struct stat st;
     if (stat(filepath, &st) == 0) {
         return (long long)st.st_size;
@@ -14,6 +17,10 @@ long long get_file_size(const char *filepath) {
 }
 
 bool are_files_identical(const char *path1, const char *path2) {
+    if (!path1 || !path2) {
+        return false;
+    }
+
     long long size1 = get_file_size(path1);
     long long size2 = get_file_size(path2);
 
@@ -41,13 +48,13 @@ bool are_files_identical(const char *path1, const char *path2) {
         bytes1 = fread(buf1, 1, CHUNK_SIZE, f1);
         bytes2 = fread(buf2, 1, CHUNK_SIZE, f2);
 
-        if (bytes1 != bytes2) {
+        if (bytes1 != bytes2 || ferror(f1) || ferror(f2)) {
             identical = false;
             break;
         }
 
         if (bytes1 == 0) {
-            break; // Reached End-Of-File (EOF) with all bytes matching
+            break; // Reached End-Of-File (EOF) on both files with all bytes matching
         }
 
         if (memcmp(buf1, buf2, bytes1) != 0) {
