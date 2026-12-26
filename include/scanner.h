@@ -49,12 +49,17 @@ int scan_directory(const char *dir_path, FileList *list);
 // Returns true on success.
 bool get_file_identity(const char *path, uint64_t *dev, uint64_t *ino);
 
-// Deletes a file by UTF-8 path.
+// Removes a file by UTF-8 path.
+// On Windows, moves the file to the Recycle Bin so deletion can be undone.
 // Returns 0 on success, -1 on failure.
 int delete_file_path(const char *path);
 
 #ifdef _WIN32
 #include <wchar.h>
+// Opens the native Windows "Select Folder" dialog and returns a heap-allocated
+// UTF-8 folder path, or NULL if the user clicked Cancel (or on error).
+// Caller must free() the returned string.
+char *pick_folder_dialog(void);
 // Converts a UTF-8 path to a heap-allocated UTF-16 path, prepending \\?\ when needed
 // for long paths. Caller must free() the returned buffer.
 wchar_t *utf8_to_win_long_path(const char *utf8_path);

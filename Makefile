@@ -7,7 +7,7 @@ TARGET = dupfinder
 ifeq ($(OS),Windows_NT)
 	TARGET = dupfinder.exe
 	LDFLAGS += -static -s
-	LDLIBS += -lshell32
+	LDLIBS += -lshell32 -lole32
 endif
 
 .PHONY: all clean

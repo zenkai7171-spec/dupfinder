@@ -103,7 +103,7 @@ jobs:
       - name: Build (MinGW-w64 x64 static)
         shell: pwsh
         run: |
-          gcc -std=c11 -O2 -Wall -Wextra -Wpedantic -Werror -s -static -Iinclude src/*.c -lshell32 -o dupfinder-win-x64.exe
+          gcc -std=c11 -O2 -Wall -Wextra -Wpedantic -Werror -s -static -Iinclude src/*.c -lshell32 -lole32 -o dupfinder-win-x64.exe
           Get-Item dupfinder-win-x64.exe | Select-Object Name, Length
 
       - name: Smoke test (Windows MinGW-w64 x64)
@@ -114,12 +114,15 @@ jobs:
           [System.IO.File]::WriteAllText((Join-Path $tmp "a.txt"), "same-content")
           [System.IO.File]::WriteAllText((Join-Path $tmp "b.txt"), "same-content")
           [System.IO.File]::WriteAllText((Join-Path $tmp "日本語.txt"), "same-content")
+          [System.IO.File]::WriteAllText((Join-Path $tmp "empty1.txt"), "")
+          [System.IO.File]::WriteAllText((Join-Path $tmp "empty2.txt"), "")
           New-Item -ItemType HardLink -Path (Join-Path $tmp "hl.txt") -Target (Join-Path $tmp "a.txt") | Out-Null
           $out = ("s`n" | .\dupfinder-win-x64.exe $tmp) | Out-String
           Write-Host $out
           if ($LASTEXITCODE -ne 0) { exit 1 }
           if ($out -notmatch "Duplicate groups detected: 1") { exit 1 }
           if ($out -notmatch "3 identical files") { exit 1 }
+          if ($out -notmatch "Empty files skipped\s*:\s*2") { exit 1 }
           Remove-Item -Recurse -Force $tmp
 
       - name: Upload x64 binary

@@ -113,6 +113,37 @@ static int read_menu_choice(size_t max_val, bool allow_skip, size_t *out_val) {
     return 1;
 }
 
+// Formats a byte count into a friendly string like "512 B", "12.50 KB", "4.20 MB", or "1.85 GB".
+static void format_bytes(uint64_t bytes, char *buf, size_t buf_size) {
+    const double KB = 1024.0;
+    const double MB = KB * 1024.0;
+    const double GB = MB * 1024.0;
+
+    if (bytes < 1024U) {
+        snprintf(buf, buf_size, "%llu B", (unsigned long long)bytes);
+    } else if ((double)bytes < MB) {
+        snprintf(buf, buf_size, "%.2f KB", (double)bytes / KB);
+    } else if ((double)bytes < GB) {
+        snprintf(buf, buf_size, "%.2f MB", (double)bytes / MB);
+    } else {
+        snprintf(buf, buf_size, "%.2f GB", (double)bytes / GB);
+    }
+}
+
+#ifdef _WIN32
+#define ACTION_VERB_CAP "Move"
+#define ACTION_PAST     "Moved to Recycle Bin"
+#define ACTION_FAIL     "Failed to move to Recycle Bin"
+#define ACTION_NOTE     " (to Recycle Bin)"
+#define ACTION_PLURAL   "moves the other"
+#else
+#define ACTION_VERB_CAP "Delete"
+#define ACTION_PAST     "Deleted"
+#define ACTION_FAIL     "Failed to delete"
+#define ACTION_NOTE     ""
+#define ACTION_PLURAL   "deletes the other"
+#endif
+
 static bool handle_duplicate_group(const FileList *list,
                                    const size_t *group,
                                    size_t group_len,
@@ -120,6 +151,9 @@ static bool handle_duplicate_group(const FileList *list,
                                    size_t *dup_files,
                                    uint64_t *bytes_freed) {
     uint64_t size = list->files[group[0]].size;
+    char size_str[32];
+    format_bytes(size, size_str, sizeof(size_str));
+
     (*dup_groups)++;
     (*dup_files) += (group_len - 1);
 
@@ -127,12 +161,12 @@ static bool handle_duplicate_group(const FileList *list,
     if (group_len == 2) {
         const char *p1 = file_list_path(list, group[0]);
         const char *p2 = file_list_path(list, group[1]);
-        printf("[DUPLICATE FOUND]\n");
-        printf("  [1] %s (%llu bytes)\n", p1, (unsigned long long)size);
-        printf("  [2] %s (%llu bytes)\n", p2, (unsigned long long)size);
+        printf("[DUPLICATE FOUND] (%s each)\n", size_str);
+        printf("  [1] %s\n", p1);
+        printf("  [2] %s\n", p2);
         printf("Actions:\n");
-        printf("  1. Delete [2] (Keep [1])\n");
-        printf("  2. Delete [1] (Keep [2])\n");
+        printf("  1. %s [2]%s (Keep [1])\n", ACTION_VERB_CAP, ACTION_NOTE);
+        printf("  2. %s [1]%s (Keep [2])\n", ACTION_VERB_CAP, ACTION_NOTE);
         printf("  3. Skip (Keep both)\n");
         printf("Enter choice (1-3): ");
 
@@ -149,17 +183,17 @@ static bool handle_duplicate_group(const FileList *list,
 
         if (choice == 1) {
             if (delete_file_path(p2) == 0) {
-                printf("-> Deleted: %s\n", p2);
+                printf("-> %s: %s\n", ACTION_PAST, p2);
                 *bytes_freed += size;
             } else {
-                printf("-> Error: Failed to delete %s\n", p2);
+                printf("-> Error: %s %s\n", ACTION_FAIL, p2);
             }
         } else if (choice == 2) {
             if (delete_file_path(p1) == 0) {
-                printf("-> Deleted: %s\n", p1);
+                printf("-> %s: %s\n", ACTION_PAST, p1);
                 *bytes_freed += size;
             } else {
-                printf("-> Error: Failed to delete %s\n", p1);
+                printf("-> Error: %s %s\n", ACTION_FAIL, p1);
             }
         } else {
             printf("-> Skipped.\n");
@@ -168,13 +202,13 @@ static bool handle_duplicate_group(const FileList *list,
         return true;
     }
 
-    printf("[DUPLICATE GROUP] (%zu identical files, %llu bytes each)\n",
-           group_len, (unsigned long long)size);
+    printf("[DUPLICATE GROUP] (%zu identical files, %s each)\n",
+           group_len, size_str);
     for (size_t k = 0; k < group_len; k++) {
         printf("  [%zu] %s\n", k + 1, file_list_path(list, group[k]));
     }
-    printf("Enter copy number to KEEP (1-%zu, deletes the other %zu), or 's' to skip: ",
-           group_len, group_len - 1);
+    printf("Enter copy number to KEEP (1-%zu, %s %zu%s), or 's' to skip: ",
+           group_len, ACTION_PLURAL, group_len - 1, ACTION_NOTE);
 
     size_t keep_choice = 0;
     int rc = read_menu_choice(group_len, true, &keep_choice);
@@ -198,10 +232,10 @@ static bool handle_duplicate_group(const FileList *list,
         }
         const char *del_path = file_list_path(list, group[k]);
         if (delete_file_path(del_path) == 0) {
-            printf("-> Deleted: %s\n", del_path);
+            printf("-> %s: %s\n", ACTION_PAST, del_path);
             *bytes_freed += size;
         } else {
-            printf("-> Error: Failed to delete %s\n", del_path);
+            printf("-> Error: %s %s\n", ACTION_FAIL, del_path);
         }
     }
     printf("\n");
@@ -298,6 +332,7 @@ static int run_dupfinder(const char *target_dir) {
 
     size_t dup_groups = 0;
     size_t dup_files = 0;
+    size_t skipped_empty = 0;
     uint64_t total_bytes_freed = 0;
     bool keep_going = true;
 
@@ -309,6 +344,14 @@ static int run_dupfinder(const char *target_dir) {
         size_t s_end = s + 1;
         while (s_end < list.count && list.files[s_end].size == size) {
             s_end++;
+        }
+
+        // Skip 0-byte empty files: removing them frees 0 bytes and may break
+        // placeholder files (like .gitkeep or empty config markers).
+        if (size == 0) {
+            skipped_empty += (s_end - s);
+            s = s_end;
+            continue;
         }
 
         size_t run_len = s_end - s;
@@ -458,16 +501,41 @@ static int run_dupfinder(const char *target_dir) {
 
     file_list_free(&list);
 
+    char freed_str[32];
+    format_bytes(total_bytes_freed, freed_str, sizeof(freed_str));
+
+    if (dup_groups == 0 && keep_going) {
+        printf("No duplicate files found.\n\n");
+    }
+
     printf("========================================\n");
     printf("Scan Summary:\n");
     printf("  Duplicate groups detected: %zu\n", dup_groups);
     printf("  Extra duplicate files    : %zu\n", dup_files);
-    printf("  Total disk space freed   : %llu bytes (%.2f KB)\n",
-           (unsigned long long)total_bytes_freed, total_bytes_freed / 1024.0);
+    if (skipped_empty > 0) {
+        printf("  Empty files skipped      : %zu\n", skipped_empty);
+    }
+    printf("  Total disk space freed   : %s (%llu bytes)\n",
+           freed_str, (unsigned long long)total_bytes_freed);
     printf("========================================\n");
 
     return 0;
 }
+
+#ifdef _WIN32
+// When a user double-clicks dupfinder.exe (or drags a folder onto it), Windows
+// creates a brand-new console window owned ONLY by this process. If we don't
+// pause before returning, the window closes instantly before they can read it.
+static void pause_if_own_console(void) {
+    DWORD pids[2];
+    if (GetConsoleProcessList(pids, 2) == 1) {
+        printf("\nPress Enter to exit...");
+        fflush(stdout);
+        int c = getchar();
+        (void)c;
+    }
+}
+#endif
 
 int main(int argc, char *argv[]) {
 #ifdef _WIN32
@@ -479,25 +547,41 @@ int main(int argc, char *argv[]) {
     LPWSTR *wargv = CommandLineToArgvW(GetCommandLineW(), &wargc);
     if (!wargv) {
         fprintf(stderr, "Error: Failed to parse command line arguments.\n");
+        pause_if_own_console();
         return 1;
     }
 
-    if (wargc != 2) {
-        fprintf(stderr, "Usage: dupfinder <folder-path>\n");
-        fprintf(stderr, "Example: dupfinder .\n");
+    char *utf8_dir = NULL;
+    if (wargc == 1) {
+        // No folder given (user double-clicked the .exe) -> show folder popup!
+        printf("Opening folder selector...\n");
+        utf8_dir = pick_folder_dialog();
         LocalFree(wargv);
-        return 1;
-    }
-
-    char *utf8_dir = wide_to_utf8(wargv[1]);
-    LocalFree(wargv);
-    if (!utf8_dir) {
-        fprintf(stderr, "Error: Failed to convert folder path to UTF-8.\n");
+        if (!utf8_dir) {
+            printf("No folder selected. Exiting.\n");
+            pause_if_own_console();
+            return 0;
+        }
+    } else if (wargc == 2) {
+        // Folder passed via drag-and-drop OR command line.
+        utf8_dir = wide_to_utf8(wargv[1]);
+        LocalFree(wargv);
+        if (!utf8_dir) {
+            fprintf(stderr, "Error: Failed to convert folder path to UTF-8.\n");
+            pause_if_own_console();
+            return 1;
+        }
+    } else {
+        fprintf(stderr, "Usage: dupfinder <folder-path>\n");
+        fprintf(stderr, "Tip: Double-click dupfinder.exe or drag a folder onto it.\n");
+        LocalFree(wargv);
+        pause_if_own_console();
         return 1;
     }
 
     int rc = run_dupfinder(utf8_dir);
     free(utf8_dir);
+    pause_if_own_console();
     return rc;
 #else
     if (argc != 2) {

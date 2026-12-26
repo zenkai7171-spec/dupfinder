@@ -13,6 +13,13 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include <shellapi.h>
+#include <shlobj.h>
+#include <objbase.h>
+#ifdef _MSC_VER
+#pragma comment(lib, "shell32.lib")
+#pragma comment(lib, "ole32.lib")
+#endif
 #else
 #include <dirent.h>
 #include <sys/stat.h>
@@ -401,19 +408,90 @@ bool get_file_identity(const char *path, uint64_t *dev, uint64_t *ino) {
     return true;
 }
 
+// Moves a file to the Windows Recycle Bin so users can restore it if needed.
 int delete_file_path(const char *path) {
     if (!path) {
         return -1;
     }
 
-    wchar_t *wpath = utf8_to_win_long_path(path);
-    if (!wpath) {
+    wchar_t *raw = utf8_to_wide_raw(path);
+    if (!raw) {
         return -1;
     }
 
-    BOOL ok = DeleteFileW(wpath);
-    free(wpath);
-    return ok ? 0 : -1;
+    // SHFileOperationW with FOF_ALLOWUNDO needs a full absolute path (otherwise
+    // relative paths may be deleted permanently instead of going to Recycle Bin).
+    DWORD abs_len = GetFullPathNameW(raw, 0, NULL, NULL);
+    if (abs_len == 0) {
+        free(raw);
+        return -1;
+    }
+
+    // Allocate +1 extra wchar_t because pFrom must end with TWO NUL characters.
+    wchar_t *from = malloc(((size_t)abs_len + 1) * sizeof(wchar_t));
+    if (!from) {
+        free(raw);
+        return -1;
+    }
+
+    DWORD written = GetFullPathNameW(raw, abs_len, from, NULL);
+    free(raw);
+    if (written == 0 || written >= abs_len) {
+        free(from);
+        return -1;
+    }
+
+    // SHFileOperationW expects backslashes instead of forward slashes.
+    for (DWORD i = 0; i < written; i++) {
+        if (from[i] == L'/') {
+            from[i] = L'\\';
+        }
+    }
+    from[written] = L'\0';
+    from[written + 1] = L'\0';
+
+    SHFILEOPSTRUCTW op;
+    memset(&op, 0, sizeof(op));
+    op.wFunc = FO_DELETE;
+    op.pFrom = from;
+    op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI;
+
+    int rc = SHFileOperationW(&op);
+    free(from);
+    return (rc == 0 && !op.fAnyOperationsAborted) ? 0 : -1;
+}
+
+// Opens the built-in Windows "Select Folder" popup window.
+char *pick_folder_dialog(void) {
+    // Windows shell dialogs need COM initialized on the current thread.
+    HRESULT hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    bool com_initialized = SUCCEEDED(hr);
+
+    BROWSEINFOW bi;
+    memset(&bi, 0, sizeof(bi));
+    bi.lpszTitle = L"Select a folder to scan for duplicate files:";
+    // Return real filesystem folders only, using the modern resizable dialog.
+    bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE | BIF_NONEWFOLDERBUTTON;
+
+    LPITEMIDLIST pidl = SHBrowseForFolderW(&bi);
+    if (!pidl) {
+        if (com_initialized) {
+            CoUninitialize();
+        }
+        return NULL; // User pressed Cancel or closed the popup.
+    }
+
+    wchar_t selected[MAX_PATH];
+    char *utf8_path = NULL;
+    if (SHGetPathFromIDListW(pidl, selected)) {
+        utf8_path = wide_to_utf8(selected);
+    }
+
+    CoTaskMemFree(pidl);
+    if (com_initialized) {
+        CoUninitialize();
+    }
+    return utf8_path;
 }
 
 #else // POSIX fallback
